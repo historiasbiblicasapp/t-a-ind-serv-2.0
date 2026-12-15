@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import {
   Building,
   Building2,
@@ -21,15 +21,31 @@ import {
   MapPinned,
   ExternalLink,
   Info,
-  Briefcase
+  Briefcase,
+  AlertTriangle,
+  Link2Off,
+  X,
+  CheckCircle
 } from 'lucide-react';
 import { useData } from '../contexts/DataContext';
 import { Company, OperationalUnit, Department, WorkArea, CompanyType } from '../types/organizational';
+import { WorkOrder } from '../types/workOrder';
+import { Equipment } from '../types/equipment';
 import { Modal } from '../components/common/Modal';
 import { generateUUID } from '../lib/utils';
 
 interface CompaniesViewProps {
   onOpenNewOSWithCompany?: (companyName: string, unitName?: string) => void;
+}
+
+interface DeleteTarget {
+  type: 'unit' | 'company';
+  id: string;
+  name: string;
+  code?: string;
+  linkedOrders: WorkOrder[];
+  linkedUnits?: OperationalUnit[];
+  linkedEquipment?: Equipment[];
 }
 
 export const CompaniesView: React.FC<CompaniesViewProps> = ({ onOpenNewOSWithCompany }) => {
@@ -38,6 +54,7 @@ export const CompaniesView: React.FC<CompaniesViewProps> = ({ onOpenNewOSWithCom
     units,
     departments,
     areas,
+    equipment,
     saveCompany,
     deleteCompany,
     saveUnit,
@@ -70,8 +87,20 @@ export const CompaniesView: React.FC<CompaniesViewProps> = ({ onOpenNewOSWithCom
   const [newDeptAreas, setNewDeptAreas] = useState<string[]>([]);
   const [areaInput, setAreaInput] = useState('');
 
-  // Delete Feedback
+  // Delete Feedback & Interactive Modal
   const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<DeleteTarget | null>(null);
+  const [toastMessage, setToastMessage] = useState<{
+    type: 'success' | 'error' | 'info';
+    title: string;
+    message: string;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!toastMessage) return;
+    const timer = setTimeout(() => setToastMessage(null), 6000);
+    return () => clearTimeout(timer);
+  }, [toastMessage]);
 
   // Form State for Company
   const [compName, setCompName] = useState('');
@@ -202,12 +231,19 @@ export const CompaniesView: React.FC<CompaniesViewProps> = ({ onOpenNewOSWithCom
     const comp = companies.find(c => c.id === id);
     if (!comp) return;
 
-    if (window.confirm(`Deseja realmente excluir a empresa "${comp.name}" e todas as suas unidades?`)) {
-      const res = deleteCompany(id);
-      if (!res.success) {
-        setDeleteError(res.error || 'Erro ao excluir empresa.');
-      }
-    }
+    const linkedOrders = workOrders.filter(
+      w => w.companyId === id || (w.company && w.company.trim().toLowerCase() === comp.name.trim().toLowerCase())
+    );
+    const linkedUnits = units.filter(u => u.companyId === id);
+
+    setDeleteTarget({
+      type: 'company',
+      id,
+      name: comp.name,
+      code: comp.cnpj,
+      linkedOrders,
+      linkedUnits
+    });
   };
 
   // Handler for Unit Modal
@@ -293,10 +329,65 @@ export const CompaniesView: React.FC<CompaniesViewProps> = ({ onOpenNewOSWithCom
     const unitItem = units.find(u => u.id === id);
     if (!unitItem) return;
 
-    if (window.confirm(`Deseja realmente excluir a unidade "${unitItem.name}"?`)) {
-      const res = deleteUnit(id);
-      if (!res.success) {
-        setDeleteError(res.error || 'Erro ao excluir unidade.');
+    const linkedOrders = workOrders.filter(
+      w => w.unitId === id || (w.unit && w.unit.trim().toLowerCase() === unitItem.name.trim().toLowerCase())
+    );
+    const linkedEq = equipment.filter(
+      e => e.unitId === id || (e.unit && e.unit.trim().toLowerCase() === unitItem.name.trim().toLowerCase())
+    );
+
+    setDeleteTarget({
+      type: 'unit',
+      id,
+      name: unitItem.name,
+      code: unitItem.code,
+      linkedOrders,
+      linkedEquipment: linkedEq
+    });
+  };
+
+  const handleConfirmDelete = (force: boolean = false) => {
+    if (!deleteTarget) return;
+
+    if (deleteTarget.type === 'unit') {
+      const res = deleteUnit(deleteTarget.id, force);
+      if (res.success) {
+        setToastMessage({
+          type: 'success',
+          title: 'Unidade Excluída',
+          message: force && (deleteTarget.linkedOrders.length > 0 || (deleteTarget.linkedEquipment?.length || 0) > 0)
+            ? `A unidade "${deleteTarget.name}" foi excluída e ${deleteTarget.linkedOrders.length} ordens de serviço / ${deleteTarget.linkedEquipment?.length || 0} equipamentos foram desvinculados com segurança, mantendo todo o histórico de manutenção intacto.`
+            : `A unidade "${deleteTarget.name}" foi excluída com sucesso.`
+        });
+        setDeleteTarget(null);
+        setDeleteError(null);
+      } else {
+        setDeleteError(res.error || 'Não foi possível excluir a unidade.');
+        setToastMessage({
+          type: 'error',
+          title: 'Exclusão Bloqueada',
+          message: res.error || 'A unidade possui registros vinculados que impedem a exclusão direta.'
+        });
+      }
+    } else if (deleteTarget.type === 'company') {
+      const res = deleteCompany(deleteTarget.id, force);
+      if (res.success) {
+        setToastMessage({
+          type: 'success',
+          title: 'Empresa Excluída',
+          message: force && deleteTarget.linkedOrders.length > 0
+            ? `A empresa "${deleteTarget.name}" foi excluída e ${deleteTarget.linkedOrders.length} ordens foram desvinculadas mantendo o histórico intacto.`
+            : `A empresa "${deleteTarget.name}" foi excluída com sucesso.`
+        });
+        setDeleteTarget(null);
+        setDeleteError(null);
+      } else {
+        setDeleteError(res.error || 'Não foi possível excluir a empresa.');
+        setToastMessage({
+          type: 'error',
+          title: 'Exclusão Bloqueada',
+          message: res.error || 'A empresa possui registros vinculados que impedem a exclusão direta.'
+        });
       }
     }
   };
@@ -1311,6 +1402,192 @@ export const CompaniesView: React.FC<CompaniesViewProps> = ({ onOpenNewOSWithCom
           </div>
         </form>
       </Modal>
+
+      {/* Modal Interativo de Exclusão e Resolução de Conflitos */}
+      {deleteTarget && (
+        <Modal
+          isOpen={true}
+          onClose={() => setDeleteTarget(null)}
+          title={
+            deleteTarget.linkedOrders.length > 0 ||
+            (deleteTarget.linkedEquipment?.length || 0) > 0 ||
+            (deleteTarget.linkedUnits?.length || 0) > 0
+              ? `Vínculos Detectados: ${deleteTarget.type === 'unit' ? 'Unidade' : 'Empresa'} "${deleteTarget.name}"`
+              : `Excluir ${deleteTarget.type === 'unit' ? 'Unidade' : 'Empresa'}`
+          }
+        >
+          <div className="space-y-4">
+            {deleteTarget.linkedOrders.length > 0 ||
+            (deleteTarget.linkedEquipment?.length || 0) > 0 ||
+            (deleteTarget.linkedUnits?.length || 0) > 0 ? (
+              <>
+                <div className="p-3.5 bg-amber-500/10 border border-amber-500/30 rounded-xl flex items-start gap-3">
+                  <AlertTriangle className="w-5 h-5 text-amber-400 flex-shrink-0 mt-0.5" />
+                  <div className="text-xs text-amber-200/90 leading-relaxed space-y-1">
+                    <p className="font-semibold text-amber-300 text-sm">
+                      Esta {deleteTarget.type === 'unit' ? 'unidade' : 'empresa'} possui histórico ativo no sistema
+                    </p>
+                    <p>
+                      Por segurança, o sistema bloqueia exclusões diretas para evitar orfandade de dados e quebra de relatórios históricos.
+                    </p>
+                  </div>
+                </div>
+
+                {/* Badges de vínculos */}
+                <div className="grid grid-cols-2 gap-2 text-xs">
+                  <div className="bg-slate-900 border border-slate-800 p-3 rounded-xl flex items-center justify-between">
+                    <span className="text-slate-400">Ordens de Serviço:</span>
+                    <span className="font-bold text-amber-400 bg-amber-400/10 px-2 py-0.5 rounded-full">
+                      {deleteTarget.linkedOrders.length} OS
+                    </span>
+                  </div>
+                  {deleteTarget.type === 'unit' ? (
+                    <div className="bg-slate-900 border border-slate-800 p-3 rounded-xl flex items-center justify-between">
+                      <span className="text-slate-400">Equipamentos:</span>
+                      <span className="font-bold text-blue-400 bg-blue-400/10 px-2 py-0.5 rounded-full">
+                        {deleteTarget.linkedEquipment?.length || 0}
+                      </span>
+                    </div>
+                  ) : (
+                    <div className="bg-slate-900 border border-slate-800 p-3 rounded-xl flex items-center justify-between">
+                      <span className="text-slate-400">Unidades:</span>
+                      <span className="font-bold text-emerald-400 bg-emerald-400/10 px-2 py-0.5 rounded-full">
+                        {deleteTarget.linkedUnits?.length || 0}
+                      </span>
+                    </div>
+                  )}
+                </div>
+
+                {/* Pré-visualização das Ordens Vinculadas */}
+                {deleteTarget.linkedOrders.length > 0 && (
+                  <div className="space-y-1.5">
+                    <span className="text-xs font-medium text-slate-400 block">
+                      Ordens de Serviço que utilizam este cadastro:
+                    </span>
+                    <div className="max-h-40 overflow-y-auto space-y-1.5 pr-1 border border-slate-800 rounded-xl p-2 bg-slate-950/60">
+                      {deleteTarget.linkedOrders.slice(0, 5).map(order => (
+                        <div
+                          key={order.id}
+                          className="flex items-center justify-between p-2 rounded-lg bg-slate-900 border border-slate-800/80 text-xs"
+                        >
+                          <div className="min-w-0 flex-1">
+                            <span className="font-semibold text-slate-200">OS #{order.orderNumber}</span>
+                            <span className="text-slate-400 ml-2 truncate inline-block max-w-[200px] align-bottom">
+                              {order.title || order.description}
+                            </span>
+                          </div>
+                          <span
+                            className={`px-2 py-0.5 rounded text-[10px] font-medium ${
+                              order.status === 'Concluída'
+                                ? 'bg-emerald-500/15 text-emerald-400 border border-emerald-500/20'
+                                : order.status === 'Em execução'
+                                ? 'bg-blue-500/15 text-blue-400 border border-blue-500/20'
+                                : 'bg-amber-500/15 text-amber-400 border border-amber-500/20'
+                            }`}
+                          >
+                            {order.status}
+                          </span>
+                        </div>
+                      ))}
+                      {deleteTarget.linkedOrders.length > 5 && (
+                        <p className="text-[11px] text-center text-slate-500 pt-1">
+                          + {deleteTarget.linkedOrders.length - 5} outras ordens vinculadas
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                <div className="p-3 bg-slate-900/80 border border-slate-800 rounded-xl text-xs text-slate-300 leading-relaxed">
+                  <p className="font-medium text-slate-200 mb-1">💡 Desvincular e Excluir com Segurança:</p>
+                  <p>
+                    A unidade será removida da lista ativa de cadastros. As ordens e equipamentos permanecerão com o registro histórico marcado como <span className="text-amber-400 font-mono">"{deleteTarget.name} (Desativada)"</span>, garantindo rastreabilidade total.
+                  </p>
+                </div>
+
+                <div className="flex flex-col sm:flex-row justify-end gap-2 pt-3 border-t border-slate-800">
+                  <button
+                    type="button"
+                    onClick={() => setDeleteTarget(null)}
+                    className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg text-xs font-medium transition-colors"
+                  >
+                    Cancelar
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleConfirmDelete(true)}
+                    className="px-4 py-2 bg-rose-600 hover:bg-rose-500 text-white rounded-lg text-xs font-semibold transition-colors flex items-center justify-center gap-1.5 shadow-sm"
+                  >
+                    <Link2Off className="w-3.5 h-3.5" />
+                    Desvincular e Excluir com Segurança
+                  </button>
+                </div>
+              </>
+            ) : (
+              <>
+                <p className="text-sm text-slate-300 leading-relaxed">
+                  Tem certeza de que deseja excluir {deleteTarget.type === 'unit' ? 'a unidade' : 'a empresa'}{' '}
+                  <strong className="text-white">"{deleteTarget.name}"</strong>?
+                </p>
+                <p className="text-xs text-slate-400">
+                  Esta {deleteTarget.type === 'unit' ? 'unidade não possui ordens de serviço vinculadas' : 'empresa não possui vínculos'}. A exclusão será imediata e definitiva.
+                </p>
+
+                <div className="flex justify-end gap-2 pt-3 border-t border-slate-800">
+                  <button
+                    type="button"
+                    onClick={() => setDeleteTarget(null)}
+                    className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg text-xs font-medium transition-colors"
+                  >
+                    Cancelar
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleConfirmDelete(false)}
+                    className="px-4 py-2 bg-rose-600 hover:bg-rose-500 text-white rounded-lg text-xs font-semibold transition-colors flex items-center gap-1.5 shadow-sm"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    Confirmar Exclusão
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+        </Modal>
+      )}
+
+      {/* Toast Flutuante de Feedback */}
+      {toastMessage && (
+        <div
+          id="companies-floating-toast"
+          className="fixed bottom-5 right-5 z-50 max-w-md w-[calc(100%-2.5rem)] bg-slate-900/95 border border-slate-700 shadow-2xl rounded-2xl p-4 flex items-start gap-3 backdrop-blur-md transition-all duration-300 animate-in fade-in slide-in-from-bottom-5"
+        >
+          {toastMessage.type === 'success' ? (
+            <div className="w-8 h-8 rounded-full bg-emerald-500/20 text-emerald-400 flex items-center justify-center flex-shrink-0 mt-0.5">
+              <CheckCircle2 className="w-5 h-5" />
+            </div>
+          ) : toastMessage.type === 'error' ? (
+            <div className="w-8 h-8 rounded-full bg-rose-500/20 text-rose-400 flex items-center justify-center flex-shrink-0 mt-0.5">
+              <XCircle className="w-5 h-5" />
+            </div>
+          ) : (
+            <div className="w-8 h-8 rounded-full bg-amber-500/20 text-amber-400 flex items-center justify-center flex-shrink-0 mt-0.5">
+              <Info className="w-5 h-5" />
+            </div>
+          )}
+          <div className="flex-1 min-w-0">
+            <h4 className="font-semibold text-slate-100 text-sm">{toastMessage.title}</h4>
+            <p className="text-slate-300 text-xs mt-1 leading-relaxed">{toastMessage.message}</p>
+          </div>
+          <button
+            onClick={() => setToastMessage(null)}
+            className="p-1 text-slate-400 hover:text-slate-200 hover:bg-slate-800 rounded-lg transition-colors flex-shrink-0"
+            title="Fechar notificação"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
     </div>
   );
 };

@@ -128,18 +128,23 @@ CREATE TABLE IF NOT EXISTS public.work_orders (
     unit VARCHAR(255) NOT NULL,
     department VARCHAR(255) NOT NULL,
     area VARCHAR(255) NOT NULL,
-    equipment_id UUID REFERENCES public.equipment(id) ON DELETE RESTRICT,
+    equipment_id UUID,
     equipment_code VARCHAR(50) NOT NULL,
     equipment_name VARCHAR(255) NOT NULL,
     type VARCHAR(30) NOT NULL CHECK (type IN ('Corretiva', 'Preventiva', 'Preditiva', 'Inspeção', 'Melhoria', 'Emergencial')),
     priority VARCHAR(20) NOT NULL CHECK (priority IN ('Baixa', 'Normal', 'Alta', 'Crítica')),
     description TEXT NOT NULL,
-    responsible_id UUID REFERENCES public.employees(id) ON DELETE SET NULL,
+    responsible_id UUID,
     responsible_name VARCHAR(255),
     status VARCHAR(30) NOT NULL DEFAULT 'Aberta' CHECK (status IN ('Aberta', 'Aguardando', 'Planejada', 'Em execução', 'Pausada', 'Concluída', 'Cancelada')),
     deadline_date DATE NOT NULL,
     deadline_time VARCHAR(10),
     observations TEXT,
+    scope JSONB DEFAULT '[]'::jsonb,
+    labor JSONB DEFAULT '[]'::jsonb,
+    resources JSONB DEFAULT '[]'::jsonb,
+    executions JSONB DEFAULT '[]'::jsonb,
+    milestones JSONB DEFAULT '[]'::jsonb,
     values JSONB DEFAULT '{"laborCost":0,"partsCost":0,"materialsCost":0,"servicesCost":0,"resourcesCost":0,"additionalCosts":0,"totalCost":0}'::jsonb,
     completed_at TIMESTAMP WITH TIME ZONE,
     created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
@@ -355,3 +360,37 @@ CREATE POLICY "Allow read and insert on client_error_logs" ON public.client_erro
 `;
 
 export const supabaseFullDDL = SUPABASE_SQL_SCHEMA;
+
+export const SUPABASE_FIX_CONSTRAINTS_SQL = `-- ==============================================================================
+-- T&A INDUSTRIAL SERVICE - SCRIPT DE CORREÇÃO E COMPATIBILIDADE SUPABASE
+-- Execute este script no SQL Editor do Supabase se o seu banco já foi criado.
+-- Ele remove restrições rígidas que bloqueiam sincronização entre dispositivos
+-- e adiciona colunas de compatibilidade direta.
+-- ==============================================================================
+
+-- 1. Remove restrições de chave estrangeira rígidas em work_orders (permite salvar OS mesmo se equipamento ou técnico forem cadastrados localmente)
+ALTER TABLE public.work_orders DROP CONSTRAINT IF EXISTS work_orders_equipment_id_fkey;
+ALTER TABLE public.work_orders DROP CONSTRAINT IF EXISTS work_orders_responsible_id_fkey;
+ALTER TABLE public.work_orders DROP CONSTRAINT IF EXISTS work_orders_requester_id_fkey;
+
+-- 2. Garante que as colunas de dados aninhados e atualização existam
+ALTER TABLE public.work_orders ADD COLUMN IF NOT EXISTS scope JSONB DEFAULT '[]'::jsonb;
+ALTER TABLE public.work_orders ADD COLUMN IF NOT EXISTS labor JSONB DEFAULT '[]'::jsonb;
+ALTER TABLE public.work_orders ADD COLUMN IF NOT EXISTS resources JSONB DEFAULT '[]'::jsonb;
+ALTER TABLE public.work_orders ADD COLUMN IF NOT EXISTS executions JSONB DEFAULT '[]'::jsonb;
+ALTER TABLE public.work_orders ADD COLUMN IF NOT EXISTS milestones JSONB DEFAULT '[]'::jsonb;
+ALTER TABLE public.work_orders ADD COLUMN IF NOT EXISTS values JSONB DEFAULT '{"laborCost":0,"partsCost":0,"materialsCost":0,"servicesCost":0,"resourcesCost":0,"additionalCosts":0,"totalCost":0}'::jsonb;
+ALTER TABLE public.work_orders ADD COLUMN IF NOT EXISTS completed_at TIMESTAMP WITH TIME ZONE;
+ALTER TABLE public.work_orders ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW();
+
+-- 3. Atualiza políticas de acesso RLS de forma compatível com PostgreSQL (DROP + CREATE)
+ALTER TABLE public.work_orders ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS "Allow authenticated read for all users" ON public.work_orders;
+CREATE POLICY "Allow authenticated read for all users" ON public.work_orders FOR SELECT USING (true);
+
+DROP POLICY IF EXISTS "Allow authenticated insert for all users" ON public.work_orders;
+CREATE POLICY "Allow authenticated insert for all users" ON public.work_orders FOR INSERT WITH CHECK (true);
+
+DROP POLICY IF EXISTS "Allow authenticated update for all users" ON public.work_orders;
+CREATE POLICY "Allow authenticated update for all users" ON public.work_orders FOR UPDATE USING (true);
+`;

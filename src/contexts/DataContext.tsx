@@ -21,12 +21,14 @@ import {
   WorkOrderStatus
 } from '../types';
 import { AppStorage } from '../lib/storage';
-import { generateUUID, sortWorkOrdersByDateDesc } from '../lib/utils';
+import { generateUUID, sortWorkOrdersByDateDesc, generateNextOrderNumber } from '../lib/utils';
 import { useAuth } from './AuthContext';
 import { syncScopeToLabor } from '../lib/scopeLaborSync';
 import {
   sendTelemetryErrorToSupabase,
   syncWorkOrderToSupabase,
+  syncWorkOrderToSupabaseDetailed,
+  pullWorkOrdersFromSupabase,
   syncEquipmentToSupabase,
   syncEmployeeToSupabase,
   syncPartToSupabase,
@@ -54,10 +56,20 @@ interface DataContextType {
   areas: WorkArea[];
   kpis: KPIStats;
 
-  // Work Orders CRUD
+  // Work Orders CRUD & Cloud Sync
   saveWorkOrder: (order: WorkOrder) => void;
   deleteWorkOrder: (id: string) => void;
   updateWorkOrderStatus: (id: string, status: WorkOrderStatus) => void;
+  syncCloudWorkOrders: () => Promise<{
+    success: boolean;
+    error?: string;
+    totalOrders: number;
+    pulledCount: number;
+    pushedCount: number;
+    failedPushCount?: number;
+    pushError?: string;
+    cloudCount?: number;
+  }>;
   logWorkOrderActivity: (activity: Omit<WorkOrderActivity, 'id' | 'timestamp'>) => void;
   clearWorkOrderActivities: () => void;
   testWorkOrderPersistence: (orderId?: string) => Promise<{
@@ -92,9 +104,21 @@ interface DataContextType {
 
   // Organizational Entities CRUD (Empresas, Clientes, Unidades, Setores, Áreas)
   saveCompany: (company: Company) => void;
-  deleteCompany: (id: string) => { success: boolean; error?: string };
+  deleteCompany: (id: string, force?: boolean) => {
+    success: boolean;
+    error?: string;
+    linkedOrders?: WorkOrder[];
+    linkedUnits?: OperationalUnit[];
+    unlinkedCount?: number;
+  };
   saveUnit: (unit: OperationalUnit) => void;
-  deleteUnit: (id: string) => { success: boolean; error?: string };
+  deleteUnit: (id: string, force?: boolean) => {
+    success: boolean;
+    error?: string;
+    linkedOrders?: WorkOrder[];
+    linkedEquipment?: Equipment[];
+    unlinkedCount?: number;
+  };
   saveDepartment: (dept: Department) => void;
   deleteDepartment: (id: string) => { success: boolean; error?: string };
   saveArea: (area: WorkArea) => void;
@@ -148,92 +172,72 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
   useEffect(() => { AppStorage.setDepartments(departments); }, [departments]);
   useEffect(() => { AppStorage.setAreas(areas); }, [areas]);
 
-  // Realtime Supabase Subscription & initial cloud pull/push
+  // Realtime Supabase Subscription & initial cloud pull/push (also reconnects when config is updated)
   useEffect(() => {
-    const supabase = getSupabase();
-    if (!supabase) return;
+    let activeSubscription: any = null;
+    let activeSyncTimer: ReturnType<typeof setTimeout> | null = null;
 
-    // 1. Initial Pull: Buscar ordens já existentes no Supabase e mesclar com segurança de timestamp
-    supabase.from('work_orders').select('*').then(({ data, error }) => {
-      if (!error && data && data.length > 0) {
-        console.log(`[Supabase] ${data.length} ordens de serviço recebidas da nuvem.`);
-        setWorkOrders(prev => {
-          let merged = [...prev];
-          data.forEach((row: any) => {
-            const mappedOrder: WorkOrder = {
-              id: row.id,
-              orderNumber: row.order_number || row.orderNumber || 'OS-REMOTE',
-              requesterName: row.requester_name || row.requesterName || 'Usuário',
-              requesterId: row.requester_id || row.requesterId || '1',
-              date: row.date || new Date().toISOString().split('T')[0],
-              time: row.time || '08:00',
-              company: row.company || 'T&A Industrial Service',
-              unit: row.unit || 'Planta Principal',
-              department: row.department || 'Manutenção',
-              area: row.area || 'Produção',
-              equipmentId: row.equipment_id || row.equipmentId || '1',
-              equipmentCode: row.equipment_code || row.equipmentCode || 'EQP-01',
-              equipmentName: row.equipment_name || row.equipmentName || 'Equipamento Industrial',
-              type: row.type || 'Corretiva',
-              priority: row.priority || 'Média',
-              description: row.description || '',
-              responsibleId: row.responsible_id || row.responsibleId || '1',
-              responsibleName: row.responsible_name || row.responsibleName || 'Técnico',
-              status: row.status || 'Aberta',
-              deadlineDate: row.deadline_date || row.deadlineDate || new Date().toISOString().split('T')[0],
-              deadlineTime: row.deadline_time || row.deadlineTime || '18:00',
-              scope: row.scope || [],
-              labor: row.labor || [],
-              resources: row.resources || [],
-              milestones: row.milestones || [],
-              executions: row.executions || [],
-              observations: row.observations || '',
-              values: row.values || { laborCost: 0, totalCost: 0, partsCost: 0, materialsCost: 0, servicesCost: 0, resourcesCost: 0, additionalCosts: 0 },
-              completedAt: row.completed_at || row.completedAt || undefined,
-              createdAt: row.created_at || row.createdAt || new Date().toISOString(),
-              updatedAt: row.updated_at || row.updatedAt || new Date().toISOString()
-            };
-            const idx = merged.findIndex(w => w.id === mappedOrder.id);
-            if (idx >= 0) {
-              const localOrder = merged[idx];
-              const localTime = new Date(localOrder.updatedAt || localOrder.createdAt || 0).getTime();
-              const remoteTime = new Date(mappedOrder.updatedAt || mappedOrder.createdAt || 0).getTime();
-              // Só sobrescreve se o registro da nuvem for comprovadamente mais recente que as edições locais
-              if (remoteTime > localTime) {
-                merged[idx] = { ...localOrder, ...mappedOrder };
-              } else if (localTime > remoteTime) {
-                // Se o local tem modificações mais recentes, reenvia para a nuvem para manter atualizado
-                syncWorkOrderToSupabase(localOrder).catch(() => {});
-              }
-            } else {
-              merged.push(mappedOrder);
-            }
-          });
-          const sorted = sortWorkOrdersByDateDesc(merged);
-          AppStorage.setWorkOrders(sorted);
-          return sorted;
-        });
+    const connectAndSync = () => {
+      if (activeSyncTimer) {
+        clearTimeout(activeSyncTimer);
+        activeSyncTimer = null;
       }
-    }, (err: any) => {
-      console.warn('[Supabase] Falha ao carregar ordens de serviço:', err);
-    });
+      if (activeSubscription) {
+        const prevClient = getSupabase();
+        if (prevClient) prevClient.removeChannel(activeSubscription);
+        activeSubscription = null;
+      }
 
-    // 2. Background Sync: Enviar todas as ordens locais para o Supabase para garantir que o banco tenha todos os registros do backup
-    const syncTimer = setTimeout(() => {
-      const allOrders = AppStorage.getWorkOrders();
-      allOrders.forEach(order => {
-        syncWorkOrderToSupabase(order).catch(() => {});
+      const supabase = getSupabase();
+      if (!supabase) return;
+
+      // 1. Initial Pull: Buscar ordens já existentes no Supabase e mesclar com segurança de timestamp
+      pullWorkOrdersFromSupabase().then((res) => {
+        if (res.success && res.orders.length > 0) {
+          console.log(`[Supabase] ${res.orders.length} ordens de serviço recebidas da nuvem.`);
+          setWorkOrders(prev => {
+            let merged = [...prev];
+            res.orders.forEach((remoteOrder) => {
+              const idx = merged.findIndex(w => w.id === remoteOrder.id || (w.orderNumber && w.orderNumber === remoteOrder.orderNumber));
+              if (idx >= 0) {
+                const localOrder = merged[idx];
+                const localTime = new Date(localOrder.updatedAt || localOrder.createdAt || 0).getTime();
+                const remoteTime = new Date(remoteOrder.updatedAt || remoteOrder.createdAt || 0).getTime();
+                if (remoteTime > localTime) {
+                  merged[idx] = { ...localOrder, ...remoteOrder };
+                } else if (localTime > remoteTime) {
+                  syncWorkOrderToSupabase(localOrder).catch(() => {});
+                }
+              } else {
+                merged.push(remoteOrder);
+              }
+            });
+            const sorted = sortWorkOrdersByDateDesc(merged);
+            AppStorage.setWorkOrders(sorted);
+            return sorted;
+          });
+        } else if (!res.success) {
+          console.warn('[Supabase] Falha ao buscar ordens da nuvem:', res.error);
+        }
+      }).catch((err: any) => {
+        console.warn('[Supabase] Falha ao carregar ordens de serviço:', err);
       });
-    }, 1500);
 
-    // 3. Ouvinte Realtime para quaisquer alterações remotas vindas do banco de dados
-    const subscription = setupSupabaseRealtime((payload) => {
-      console.log('Evento em tempo real do Supabase recebido:', payload);
-      if (payload.eventType === 'INSERT' || payload.eventType === 'UPDATE') {
-        const row = payload.new;
-        if (row && row.id) {
-          setWorkOrders((prev) => {
-            const exists = prev.some((w) => w.id === row.id);
+      // 2. Background Sync: Enviar ordens locais para o Supabase
+      activeSyncTimer = setTimeout(() => {
+        const allOrders = AppStorage.getWorkOrders();
+        allOrders.forEach(order => {
+          syncWorkOrderToSupabase(order).catch(() => {});
+        });
+      }, 1500);
+
+      // 3. Ouvinte Realtime para quaisquer alterações remotas vindas do banco de dados
+      activeSubscription = setupSupabaseRealtime((payload) => {
+        console.log('Evento em tempo real do Supabase recebido:', payload);
+        if (payload.eventType === 'INSERT' || payload.eventType === 'UPDATE') {
+          const row = payload.new;
+          if (row && row.id) {
+            const rawValues = row.values || {};
             const mappedOrder: WorkOrder = {
               id: row.id,
               orderNumber: row.order_number || row.orderNumber || 'OS-REALTIME',
@@ -249,59 +253,67 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
               equipmentCode: row.equipment_code || row.equipmentCode || 'EQP-01',
               equipmentName: row.equipment_name || row.equipmentName || 'Equipamento Industrial',
               type: row.type || 'Corretiva',
-              priority: row.priority || 'Média',
+              priority: row.priority === 'Média' ? 'Normal' : (row.priority || 'Normal'),
               description: row.description || '',
               responsibleId: row.responsible_id || row.responsibleId || '1',
               responsibleName: row.responsible_name || row.responsibleName || 'Técnico',
               status: row.status || 'Aberta',
               deadlineDate: row.deadline_date || row.deadlineDate || new Date().toISOString().split('T')[0],
               deadlineTime: row.deadline_time || row.deadlineTime || '18:00',
-              scope: row.scope || [],
-              labor: row.labor || [],
-              resources: row.resources || [],
-              milestones: row.milestones || [],
-              executions: row.executions || [],
+              scope: (Array.isArray(row.scope) && row.scope.length > 0) ? row.scope : (rawValues.scope || []),
+              labor: (Array.isArray(row.labor) && row.labor.length > 0) ? row.labor : (rawValues.labor || []),
+              resources: (Array.isArray(row.resources) && row.resources.length > 0) ? row.resources : (rawValues.resources || []),
+              milestones: (Array.isArray(row.milestones) && row.milestones.length > 0) ? row.milestones : (rawValues.milestones || []),
+              executions: (Array.isArray(row.executions) && row.executions.length > 0) ? row.executions : (rawValues.executions || []),
               observations: row.observations || '',
-              values: row.values || { laborCost: 0, totalCost: 0, partsCost: 0, materialsCost: 0, servicesCost: 0, resourcesCost: 0, additionalCosts: 0 },
+              values: rawValues,
               completedAt: row.completed_at || row.completedAt || undefined,
               createdAt: row.created_at || row.createdAt || new Date().toISOString(),
               updatedAt: row.updated_at || row.updatedAt || new Date().toISOString()
             };
 
-            if (exists) {
-              const current = prev.find(w => w.id === row.id)!;
-              const localTime = new Date(current.updatedAt || current.createdAt || 0).getTime();
-              const remoteTime = new Date(mappedOrder.updatedAt || mappedOrder.createdAt || 0).getTime();
-              if (remoteTime >= localTime) {
-                const updatedList: WorkOrder[] = prev.map((w) => (w.id === row.id ? mappedOrder : w));
-                const sorted = sortWorkOrdersByDateDesc<WorkOrder>(updatedList);
-                AppStorage.setWorkOrders(sorted);
-                return sorted;
+            setWorkOrders((prev) => {
+              const exists = prev.some((w) => w.id === row.id || (w.orderNumber && w.orderNumber === mappedOrder.orderNumber));
+              if (exists) {
+                const current = prev.find(w => w.id === row.id || (w.orderNumber && w.orderNumber === mappedOrder.orderNumber))!;
+                const localTime = new Date(current.updatedAt || current.createdAt || 0).getTime();
+                const remoteTime = new Date(mappedOrder.updatedAt || mappedOrder.createdAt || 0).getTime();
+                if (remoteTime >= localTime) {
+                  const updatedList: WorkOrder[] = prev.map((w) => (w.id === current.id ? { ...current, ...mappedOrder } : w));
+                  const sorted = sortWorkOrdersByDateDesc<WorkOrder>(updatedList);
+                  AppStorage.setWorkOrders(sorted);
+                  return sorted;
+                }
+                return prev;
               }
-              return prev;
-            }
-            const updatedList: WorkOrder[] = [mappedOrder, ...prev];
-            const sorted = sortWorkOrdersByDateDesc<WorkOrder>(updatedList);
-            AppStorage.setWorkOrders(sorted);
-            return sorted;
-          });
+              const updatedList: WorkOrder[] = [mappedOrder, ...prev];
+              const sorted = sortWorkOrdersByDateDesc<WorkOrder>(updatedList);
+              AppStorage.setWorkOrders(sorted);
+              return sorted;
+            });
+          }
+        } else if (payload.eventType === 'DELETE') {
+          const oldRow = payload.old;
+          if (oldRow && oldRow.id) {
+            setWorkOrders((prev) => {
+              const updated = prev.filter((w) => w.id !== oldRow.id && w.orderNumber !== oldRow.order_number);
+              AppStorage.setWorkOrders(updated);
+              return updated;
+            });
+          }
         }
-      } else if (payload.eventType === 'DELETE') {
-        const oldRow = payload.old;
-        if (oldRow && oldRow.id) {
-          setWorkOrders((prev) => {
-            const updated = prev.filter((w) => w.id !== oldRow.id);
-            AppStorage.setWorkOrders(updated);
-            return updated;
-          });
-        }
-      }
-    });
+      });
+    };
+
+    connectAndSync();
+    window.addEventListener('tes-supabase-config-updated', connectAndSync);
 
     return () => {
-      clearTimeout(syncTimer);
-      if (subscription && supabase) {
-        supabase.removeChannel(subscription);
+      window.removeEventListener('tes-supabase-config-updated', connectAndSync);
+      if (activeSyncTimer) clearTimeout(activeSyncTimer);
+      const client = getSupabase();
+      if (activeSubscription && client) {
+        client.removeChannel(activeSubscription);
       }
     };
   }, []);
@@ -477,18 +489,21 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setWorkOrders(updatedList);
 
     // 2. Cloud Supabase Sync
-    let supabaseStatus: 'synced' | 'pending' | 'disabled' | 'error' = 'pending';
+    let supabaseStatus: 'synced' | 'pending' | 'disabled' | 'error' = getSupabase() ? 'pending' : 'disabled';
     let syncErrorMsg: string | undefined;
-    try {
-      const isSynced = await syncWorkOrderToSupabase(finalOrder);
-      if (isSynced) {
-        supabaseStatus = 'synced';
-      } else {
-        supabaseStatus = 'pending';
+    if (getSupabase()) {
+      try {
+        const syncRes = await syncWorkOrderToSupabaseDetailed(finalOrder);
+        if (syncRes.success) {
+          supabaseStatus = 'synced';
+        } else {
+          supabaseStatus = 'error';
+          syncErrorMsg = syncRes.error;
+        }
+      } catch (e: any) {
+        supabaseStatus = 'error';
+        syncErrorMsg = e?.message;
       }
-    } catch (e: any) {
-      supabaseStatus = 'error';
-      syncErrorMsg = e?.message;
     }
 
     // 3. Detect changes & generate activity summary
@@ -653,18 +668,21 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setWorkOrders(updatedList);
 
     // 2. Cloud Supabase Sync
-    let supabaseStatus: 'synced' | 'pending' | 'disabled' | 'error' = 'pending';
+    let supabaseStatus: 'synced' | 'pending' | 'disabled' | 'error' = getSupabase() ? 'pending' : 'disabled';
     let syncErrorMsg: string | undefined;
-    try {
-      const isSynced = await syncWorkOrderToSupabase(updatedOrder);
-      if (isSynced) {
-        supabaseStatus = 'synced';
-      } else {
-        supabaseStatus = 'pending';
+    if (getSupabase()) {
+      try {
+        const syncRes = await syncWorkOrderToSupabaseDetailed(updatedOrder);
+        if (syncRes.success) {
+          supabaseStatus = 'synced';
+        } else {
+          supabaseStatus = 'error';
+          syncErrorMsg = syncRes.error;
+        }
+      } catch (e: any) {
+        supabaseStatus = 'error';
+        syncErrorMsg = e?.message;
       }
-    } catch (e: any) {
-      supabaseStatus = 'error';
-      syncErrorMsg = e?.message;
     }
 
     // 3. Register WorkOrderActivity
@@ -708,6 +726,117 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
       currentOrder.orderNumber,
       { prev: `Status: ${previousStatus}`, next: `Status: ${status} (Local: ${storageRes.success ? 'OK' : 'Erro'}, Nuvem: ${supabaseStatus})` }
     );
+  };
+
+  const syncCloudWorkOrders = async (): Promise<{
+    success: boolean;
+    error?: string;
+    totalOrders: number;
+    pulledCount: number;
+    pushedCount: number;
+    failedPushCount?: number;
+    pushError?: string;
+    cloudCount?: number;
+  }> => {
+    const supabase = getSupabase();
+    if (!supabase) {
+      return {
+        success: false,
+        error: 'Supabase não está configurado neste dispositivo. Configure a URL e Chave nas Configurações.',
+        totalOrders: workOrders.length,
+        pulledCount: 0,
+        pushedCount: 0
+      };
+    }
+
+    try {
+      // 1. Puxar ordens da nuvem
+      const pullRes = await pullWorkOrdersFromSupabase();
+      if (!pullRes.success) {
+        return {
+          success: false,
+          error: `Falha ao buscar ordens no Supabase: ${pullRes.error || 'Erro desconhecido'}. Verifique se o script SQL foi executado.`,
+          totalOrders: workOrders.length,
+          pulledCount: 0,
+          pushedCount: 0
+        };
+      }
+
+      const currentList = [...AppStorage.getWorkOrders()];
+      let pulledCount = 0;
+
+      if (pullRes.orders.length > 0) {
+        pullRes.orders.forEach((remoteOrder) => {
+          const idx = currentList.findIndex(
+            w => w.id === remoteOrder.id || (w.orderNumber && w.orderNumber === remoteOrder.orderNumber)
+          );
+          if (idx >= 0) {
+            const localOrder = currentList[idx];
+            const localTime = new Date(localOrder.updatedAt || localOrder.createdAt || 0).getTime();
+            const remoteTime = new Date(remoteOrder.updatedAt || remoteOrder.createdAt || 0).getTime();
+            if (remoteTime > localTime) {
+              currentList[idx] = { ...localOrder, ...remoteOrder };
+              pulledCount++;
+            }
+          } else {
+            currentList.push(remoteOrder);
+            pulledCount++;
+          }
+        });
+      }
+
+      // 2. Enviar ordens locais para a nuvem com diagnóstico detalhado
+      let pushedCount = 0;
+      let failedPushCount = 0;
+      let firstPushError: string | undefined;
+
+      for (const order of currentList) {
+        const res = await syncWorkOrderToSupabaseDetailed(order);
+        if (res.success) {
+          pushedCount++;
+        } else {
+          failedPushCount++;
+          if (!firstPushError && res.error) {
+            firstPushError = res.error;
+          }
+        }
+      }
+
+      const sorted = sortWorkOrdersByDateDesc(currentList);
+      AppStorage.setWorkOrders(sorted);
+      setWorkOrders(sorted);
+
+      if (failedPushCount > 0 && pulledCount === 0 && pushedCount === 0) {
+        return {
+          success: false,
+          error: `Não foi possível enviar as ordens para o Supabase: ${firstPushError || 'verifique permissões RLS ou estrutura da tabela work_orders.'}`,
+          totalOrders: sorted.length,
+          pulledCount,
+          pushedCount,
+          failedPushCount,
+          pushError: firstPushError,
+          cloudCount: pullRes.count
+        };
+      }
+
+      return {
+        success: true,
+        totalOrders: sorted.length,
+        pulledCount,
+        pushedCount,
+        failedPushCount,
+        pushError: firstPushError,
+        cloudCount: pullRes.count
+      };
+    } catch (err: any) {
+      return {
+        success: false,
+        error: err.message,
+        totalOrders: workOrders.length,
+        pulledCount: 0,
+        pushedCount: 0
+      };
+    }
   };
 
   // Equipment CRUD
@@ -757,7 +886,7 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
     if (!plan) return null;
 
     const eq = equipment.find(e => e.id === plan.equipmentId);
-    const orderNum = `OS-${new Date().getFullYear()}-${String(workOrders.length + 90).padStart(4, '0')}`;
+    const orderNum = generateNextOrderNumber(workOrders);
     const now = new Date();
     const dateStr = now.toISOString().split('T')[0];
     const timeStr = now.toTimeString().substring(0, 5);
@@ -967,19 +1096,72 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
     logAudit('UPDATE', 'companies', companyData.id, companyData.name);
   };
 
-  const deleteCompany = (id: string): { success: boolean; error?: string } => {
+  const deleteCompany = (id: string, force?: boolean): {
+    success: boolean;
+    error?: string;
+    linkedOrders?: WorkOrder[];
+    linkedUnits?: OperationalUnit[];
+    unlinkedCount?: number;
+  } => {
     const comp = companies.find(c => c.id === id);
     if (!comp) return { success: false, error: 'Empresa não encontrada.' };
 
-    const hasWorkOrders = workOrders.some(w => w.companyId === id || w.company?.toLowerCase() === comp.name.toLowerCase());
-    if (hasWorkOrders) {
-      return { success: false, error: `A empresa "${comp.name}" possui Ordens de Serviço vinculadas e não pode ser excluída.` };
+    const linkedOrders = workOrders.filter(
+      w => w.companyId === id || (w.company && w.company.trim().toLowerCase() === comp.name.trim().toLowerCase())
+    );
+    const compUnits = units.filter(u => u.companyId === id);
+
+    if (!force && (linkedOrders.length > 0 || compUnits.length > 0)) {
+      return {
+        success: false,
+        error: `A empresa "${comp.name}" possui vínculos ativos (${linkedOrders.length} ordens de serviço, ${compUnits.length} unidades).`,
+        linkedOrders,
+        linkedUnits: compUnits
+      };
     }
 
-    setCompanies(prev => prev.filter(c => c.id !== id));
-    setUnits(prev => prev.filter(u => u.companyId !== id));
-    logAudit('DELETE', 'companies', id, comp.name);
-    return { success: true };
+    if (force && linkedOrders.length > 0) {
+      const updatedOrders = workOrders.map(w => {
+        if (w.companyId === id || (w.company && w.company.trim().toLowerCase() === comp.name.trim().toLowerCase())) {
+          const updatedOrder = {
+            ...w,
+            company: `${comp.name} (Desativada)`,
+            companyId: undefined,
+            updatedAt: new Date().toISOString()
+          };
+          syncWorkOrderToSupabase(updatedOrder).catch(() => {});
+          return updatedOrder;
+        }
+        return w;
+      });
+      AppStorage.setWorkOrders(updatedOrders);
+      setWorkOrders(updatedOrders);
+    }
+
+    AppStorage.markInitialIdDeleted('companies', id);
+    const nextCompanies = companies.filter(c => c.id !== id);
+    AppStorage.setCompanies(nextCompanies);
+    setCompanies(nextCompanies);
+
+    const removedUnitIds = units.filter(u => u.companyId === id).map(u => u.id);
+    removedUnitIds.forEach(uId => AppStorage.markInitialIdDeleted('units', uId));
+    const nextUnits = units.filter(u => u.companyId !== id);
+    AppStorage.setUnits(nextUnits);
+    setUnits(nextUnits);
+
+    const removedDeptIds = departments.filter(d => removedUnitIds.includes(d.unitId)).map(d => d.id);
+    const nextDepts = departments.filter(d => !removedUnitIds.includes(d.unitId));
+    AppStorage.setDepartments(nextDepts);
+    setDepartments(nextDepts);
+
+    const nextAreas = areas.filter(a => !removedDeptIds.includes(a.departmentId));
+    AppStorage.setAreas(nextAreas);
+    setAreas(nextAreas);
+
+    logAudit('DELETE', 'companies', id, comp.name, {
+      prev: force ? `Exclusão com desvinculação (${linkedOrders.length} ordens desvinculadas)` : undefined
+    });
+    return { success: true, unlinkedCount: linkedOrders.length };
   };
 
   const saveUnit = (unitData: OperationalUnit) => {
@@ -993,19 +1175,84 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
     logAudit('UPDATE', 'units', unitData.id, unitData.name);
   };
 
-  const deleteUnit = (id: string): { success: boolean; error?: string } => {
+  const deleteUnit = (id: string, force?: boolean): {
+    success: boolean;
+    error?: string;
+    linkedOrders?: WorkOrder[];
+    linkedEquipment?: Equipment[];
+    unlinkedCount?: number;
+  } => {
     const unitItem = units.find(u => u.id === id);
     if (!unitItem) return { success: false, error: 'Unidade não encontrada.' };
 
-    const hasWorkOrders = workOrders.some(w => w.unitId === id || w.unit?.toLowerCase() === unitItem.name.toLowerCase());
-    if (hasWorkOrders) {
-      return { success: false, error: `A unidade "${unitItem.name}" possui Ordens de Serviço vinculadas e não pode ser excluída.` };
+    const linkedOrders = workOrders.filter(
+      w => w.unitId === id || (w.unit && w.unit.trim().toLowerCase() === unitItem.name.trim().toLowerCase())
+    );
+    const linkedEq = equipment.filter(
+      e => e.unitId === id || (e.unit && e.unit.trim().toLowerCase() === unitItem.name.trim().toLowerCase())
+    );
+
+    if (!force && (linkedOrders.length > 0 || linkedEq.length > 0)) {
+      return {
+        success: false,
+        error: `A unidade "${unitItem.name}" possui vínculos ativos (${linkedOrders.length} ordens de serviço, ${linkedEq.length} equipamentos).`,
+        linkedOrders,
+        linkedEquipment: linkedEq
+      };
     }
 
-    setUnits(prev => prev.filter(u => u.id !== id));
-    setDepartments(prev => prev.filter(d => d.unitId !== id));
-    logAudit('DELETE', 'units', id, unitItem.name);
-    return { success: true };
+    if (force && (linkedOrders.length > 0 || linkedEq.length > 0)) {
+      // Desvincula ordens com segurança para não perder o histórico
+      const updatedOrders = workOrders.map(w => {
+        if (w.unitId === id || (w.unit && w.unit.trim().toLowerCase() === unitItem.name.trim().toLowerCase())) {
+          const updatedOrder = {
+            ...w,
+            unit: `${unitItem.name} (Desativada)`,
+            unitId: undefined,
+            updatedAt: new Date().toISOString()
+          };
+          syncWorkOrderToSupabase(updatedOrder).catch(() => {});
+          return updatedOrder;
+        }
+        return w;
+      });
+      AppStorage.setWorkOrders(updatedOrders);
+      setWorkOrders(updatedOrders);
+
+      // Desvincula equipamentos
+      const updatedEq = equipment.map(e => {
+        if (e.unitId === id || (e.unit && e.unit.trim().toLowerCase() === unitItem.name.trim().toLowerCase())) {
+          return {
+            ...e,
+            unit: `${unitItem.name} (Desativada)`,
+            unitId: undefined,
+            updatedAt: new Date().toISOString()
+          };
+        }
+        return e;
+      });
+      AppStorage.setEquipment(updatedEq);
+      setEquipment(updatedEq);
+    }
+
+    AppStorage.markInitialIdDeleted('units', id);
+    const nextUnits = units.filter(u => u.id !== id);
+    AppStorage.setUnits(nextUnits);
+    setUnits(nextUnits);
+
+    const removedDeptIds = departments.filter(d => d.unitId === id).map(d => d.id);
+    const nextDepts = departments.filter(d => d.unitId !== id);
+    AppStorage.setDepartments(nextDepts);
+    setDepartments(nextDepts);
+
+    const nextAreas = areas.filter(a => !removedDeptIds.includes(a.departmentId));
+    AppStorage.setAreas(nextAreas);
+    setAreas(nextAreas);
+
+    logAudit('DELETE', 'units', id, unitItem.name, {
+      prev: force ? `Exclusão com desvinculação (${linkedOrders.length} ordens desvinculadas)` : undefined
+    });
+    return { success: true, unlinkedCount: linkedOrders.length };
   };
 
   const saveDepartment = (deptData: Department) => {
@@ -1118,6 +1365,7 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
         saveWorkOrder,
         deleteWorkOrder,
         updateWorkOrderStatus,
+        syncCloudWorkOrders,
         logWorkOrderActivity,
         clearWorkOrderActivities,
         testWorkOrderPersistence,

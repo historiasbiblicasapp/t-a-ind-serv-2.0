@@ -80,8 +80,20 @@ function setStorageItem<T>(key: string, value: T): StorageSaveResult {
 }
 
 export class AppStorage {
+  static getDeletedInitialIds(kind: 'companies' | 'units'): string[] {
+    return getStorageItem<string[]>(`deleted_${kind}_ids`, []);
+  }
+
+  static markInitialIdDeleted(kind: 'companies' | 'units', id: string): void {
+    const current = this.getDeletedInitialIds(kind);
+    if (!current.includes(id)) {
+      setStorageItem(`deleted_${kind}_ids`, [...current, id]);
+    }
+  }
+
   static getCompanies(): Company[] {
     const list = getStorageItem<Company[]>('companies', INITIAL_COMPANIES);
+    const deletedIds = this.getDeletedInitialIds('companies');
     let modified = false;
     const upgraded = list.map(c => {
       const init = INITIAL_COMPANIES.find(i => i.id === c.id || i.name === c.name);
@@ -104,7 +116,7 @@ export class AppStorage {
     });
 
     INITIAL_COMPANIES.forEach(initComp => {
-      if (!upgraded.some(c => c.id === initComp.id || c.name === initComp.name)) {
+      if (!deletedIds.includes(initComp.id) && !upgraded.some(c => c.id === initComp.id || c.name === initComp.name)) {
         upgraded.push(initComp);
         modified = true;
       }
@@ -121,6 +133,7 @@ export class AppStorage {
 
   static getUnits(): OperationalUnit[] {
     const list = getStorageItem<OperationalUnit[]>('units', INITIAL_UNITS);
+    const deletedIds = this.getDeletedInitialIds('units');
     let modified = false;
     const upgraded = list.map(u => {
       const init = INITIAL_UNITS.find(i => i.id === u.id || i.name === u.name);
@@ -142,7 +155,7 @@ export class AppStorage {
     });
 
     INITIAL_UNITS.forEach(initUnit => {
-      if (!upgraded.some(u => u.id === initUnit.id || u.name === initUnit.name)) {
+      if (!deletedIds.includes(initUnit.id) && !upgraded.some(u => u.id === initUnit.id || u.name === initUnit.name)) {
         upgraded.push(initUnit);
         modified = true;
       }

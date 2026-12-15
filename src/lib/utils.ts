@@ -197,3 +197,25 @@ export function sortWorkOrdersByDateDesc<T extends { date?: string; time?: strin
     return numB.localeCompare(numA);
   });
 }
+
+/**
+ * Gera o próximo número sequencial de OS sem colidir com ordens já existentes no ano atual.
+ */
+export function generateNextOrderNumber(existingOrders: Array<{ orderNumber?: string }>): string {
+  const currentYear = new Date().getFullYear();
+  const prefix = `OS-${currentYear}-`;
+  let maxSeq = 102; // Garante sequência acima dos registros iniciais de demonstração
+
+  existingOrders.forEach((wo) => {
+    const num = wo.orderNumber || '';
+    if (num.startsWith(prefix)) {
+      const suffix = num.slice(prefix.length);
+      const parsed = parseInt(suffix, 10);
+      if (!isNaN(parsed) && parsed > maxSeq) {
+        maxSeq = parsed;
+      }
+    }
+  });
+
+  return `${prefix}${String(maxSeq + 1).padStart(4, '0')}`;
+}

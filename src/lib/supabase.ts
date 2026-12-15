@@ -17,6 +17,9 @@ export function saveSupabaseConfig(url: string, anonKey: string): void {
   localStorage.setItem('tes_supabase_url', url.trim());
   localStorage.setItem('tes_supabase_key', anonKey.trim());
   supabaseClient = null; // reset client to re-initialize
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new Event('tes-supabase-config-updated'));
+  }
 }
 
 export function getSupabase(): SupabaseClient | null {
@@ -35,14 +38,29 @@ export function getSupabase(): SupabaseClient | null {
   return supabaseClient;
 }
 
-export async function testSupabaseConnection(url: string, key: string): Promise<{ success: boolean; message: string }> {
+export async function testSupabaseConnection(url: string, key: string): Promise<{ success: boolean; message: string; count?: number }> {
   try {
-    const testClient = createClient(url, key);
-    const { error } = await testClient.from('work_orders').select('count', { count: 'exact', head: true });
-    if (error && error.code !== 'PGRST116' && !error.message.includes('relation') && !error.message.includes('does not exist')) {
-      return { success: false, message: error.message };
+    const cleanUrl = url.trim();
+    const cleanKey = key.trim();
+    if (!cleanUrl || !cleanKey) {
+      return { success: false, message: 'Informe a URL e a Anon Key do projeto Supabase.' };
     }
-    return { success: true, message: 'Conexão com o Supabase estabelecida com sucesso!' };
+    const testClient = createClient(cleanUrl, cleanKey);
+    const { count, error } = await testClient.from('work_orders').select('id', { count: 'exact', head: true });
+    if (error) {
+      if (error.message?.includes('relation') || error.message?.includes('does not exist') || error.code === '42P01') {
+        return {
+          success: false,
+          message: 'Conectou ao projeto, mas a tabela "work_orders" não existe no Supabase. Execute o Script SQL (aba Esquema SQL DDL) no SQL Editor do Supabase.'
+        };
+      }
+      return { success: false, message: `Erro ao consultar work_orders: ${error.message}` };
+    }
+    return {
+      success: true,
+      count: count ?? 0,
+      message: `Conexão com o Supabase estabelecida! Tabela work_orders acessível (${count ?? 0} ordem(ns) na nuvem).`
+    };
   } catch (err: any) {
     return { success: false, message: err.message || 'Erro ao conectar com Supabase' };
   }
@@ -97,48 +115,198 @@ export async function sendTelemetryErrorToSupabase(payload: ClientErrorPayload):
   return false;
 }
 
+export function generateUUID(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
+    const r = (Math.random() * 16) | 0;
+    const v = c === 'x' ? r : (r & 0x3) | 0x8;
+    return v.toString(16);
+  });
+}
+
+export function isValidUUID(str: any): boolean {
+  if (!str || typeof str !== 'string') return false;
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(str.trim());
+}
+
+export function toValidUUIDOrNull(val: any): string | null {
+  if (!val || typeof val !== 'string') return null;
+  const trimmed = val.trim();
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(trimmed) ? trimmed : null;
+}
+
 /**
- * Sincroniza uma Ordem de Serviço diretamente no Supabase em tempo real com schema flexível
+ * Gera um UUID determinístico a partir de um ID legado (ex: 'wo-1')
+ * para que a mesma OS local sempre corresponda ao mesmo registro no Supabase.
  */
-export async function syncWorkOrderToSupabase(order: any): Promise<boolean> {
+function deterministicUUIDFromLegacyId(legacyId: string): string {
+  let h1 = 0xdeadbeef;
+  let h2 = 0x41c6ce57;
+  for (let i = 0; i < legacyId.length; i++) {
+    const ch = legacyId.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 2654435761);
+    h2 = Math.imul(h2 ^ ch, 1597334677);
+  }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+  const hex1 = (h1 >>> 0).toString(16).padStart(8, '0');
+  const hex2 = (h2 >>> 0).toString(16).padStart(8, '0');
+  const tail = Array.from(legacyId)
+    .map(c => c.charCodeAt(0).toString(16).padStart(2, '0'))
+    .join('')
+    .padEnd(16, '0')
+    .slice(0, 16);
+  return `${hex1}-${hex2.slice(0, 4)}-4${hex2.slice(5, 8)}-8${tail.slice(0, 3)}-${tail.slice(3, 15)}`;
+}
+
+export function ensureUUID(id?: string): string {
+  if (id && isValidUUID(id)) return id.trim();
+  if (id && id.trim().length > 0) return deterministicUUIDFromLegacyId(id.trim());
+  return generateUUID();
+}
+
+function normalizeDate(d?: string): string {
+  if (!d) return new Date().toISOString().split('T')[0];
+  if (d.includes('/')) {
+    const parts = d.split('/');
+    if (parts.length === 3 && parts[2].length === 4) {
+      return `${parts[2]}-${parts[1].padStart(2, '0')}-${parts[0].padStart(2, '0')}`;
+    }
+  }
+  return d.split('T')[0];
+}
+
+export interface SyncWorkOrderResult {
+  success: boolean;
+  error?: string;
+  syncedId?: string;
+}
+
+/**
+ * Sincroniza uma Ordem de Serviço diretamente no Supabase com tolerância a FKs, conflitos de order_number e colunas ausentes
+ */
+export async function syncWorkOrderToSupabaseDetailed(order: any): Promise<SyncWorkOrderResult> {
   const client = getSupabase();
-  if (!client) return false;
+  if (!client) return { success: false, error: 'Supabase não configurado.' };
 
   try {
+    const safeId = ensureUUID(order.id);
+    const validPriorities = ['Baixa', 'Normal', 'Alta', 'Crítica'];
+    const validTypes = ['Corretiva', 'Preventiva', 'Preditiva', 'Inspeção', 'Melhoria', 'Emergencial'];
+    const validStatuses = ['Aberta', 'Aguardando', 'Planejada', 'Em execução', 'Pausada', 'Concluída', 'Cancelada'];
+
+    let safePriority = order.priority;
+    if (!validPriorities.includes(safePriority)) {
+      safePriority = safePriority === 'Média' ? 'Normal' : 'Normal';
+    }
+
+    let safeType = order.type;
+    if (!validTypes.includes(safeType)) safeType = 'Corretiva';
+
+    let safeStatus = order.status;
+    if (!validStatuses.includes(safeStatus)) safeStatus = 'Aberta';
+
+    const jsonValues = {
+      ...(typeof order.values === 'object' && order.values ? order.values : {}),
+      scope: Array.isArray(order.scope) ? order.scope : [],
+      labor: Array.isArray(order.labor) ? order.labor : [],
+      resources: Array.isArray(order.resources) ? order.resources : [],
+      executions: Array.isArray(order.executions) ? order.executions : [],
+      milestones: Array.isArray(order.milestones) ? order.milestones : []
+    };
+
     const payload: any = {
-      id: order.id,
+      id: safeId,
       order_number: order.orderNumber,
-      requester_name: order.requesterName || order.responsibleName || '',
-      requester_id: order.requesterId || null,
-      date: order.date || new Date().toISOString().split('T')[0],
+      requester_name: order.requesterName || order.responsibleName || 'Usuário',
+      requester_id: toValidUUIDOrNull(order.requesterId),
+      date: normalizeDate(order.date),
       time: order.time || '08:00',
       company: order.company || '',
       unit: order.unit || '',
       department: order.department || '',
       area: order.area || '',
-      equipment_id: order.equipmentId || null,
+      equipment_id: toValidUUIDOrNull(order.equipmentId),
       equipment_code: order.equipmentCode || '',
       equipment_name: order.equipmentName || '',
-      type: order.type || 'Corretiva',
-      priority: order.priority || 'Média',
+      type: safeType,
+      priority: safePriority,
       description: order.description || '',
-      responsible_id: order.responsibleId || null,
+      responsible_id: toValidUUIDOrNull(order.responsibleId),
       responsible_name: order.responsibleName || '',
-      status: order.status || 'Aberta',
-      deadline_date: order.deadlineDate || order.date || new Date().toISOString().split('T')[0],
+      status: safeStatus,
+      deadline_date: normalizeDate(order.deadlineDate || order.date),
       deadline_time: order.deadlineTime || '18:00',
       observations: order.observations || '',
-      scope: order.scope || [],
-      labor: order.labor || [],
-      resources: order.resources || [],
-      milestones: order.milestones || [],
-      executions: order.executions || [],
-      values: order.values || {},
+      scope: Array.isArray(order.scope) ? order.scope : [],
+      labor: Array.isArray(order.labor) ? order.labor : [],
+      resources: Array.isArray(order.resources) ? order.resources : [],
+      executions: Array.isArray(order.executions) ? order.executions : [],
+      milestones: Array.isArray(order.milestones) ? order.milestones : [],
+      values: jsonValues,
       completed_at: order.completedAt || null,
-      updated_at: new Date().toISOString()
+      updated_at: order.updatedAt || new Date().toISOString()
     };
 
-    const { error } = await client.from('work_orders').upsert(payload, { onConflict: 'id' });
+    const tryUpsert = async (dataToSend: any) => {
+      return await client.from('work_orders').upsert(dataToSend, { onConflict: 'id' });
+    };
+
+    let { error } = await tryUpsert(payload);
+
+    // Fallback 1: Colunas inexistentes em schemas antigos (PGRST204)
+    let columnRetries = 0;
+    while (error && (error.code === 'PGRST204' || error.message?.includes('Could not find the')) && columnRetries < 8) {
+      const match = error.message.match(/Could not find the '([^']+)' column/);
+      if (match && match[1] && match[1] in payload) {
+        console.warn(`[Supabase] Coluna "${match[1]}" não existe no banco remoto. Reenviando sem ela.`);
+        delete payload[match[1]];
+        const retry = await tryUpsert(payload);
+        error = retry.error;
+        columnRetries++;
+      } else {
+        break;
+      }
+    }
+
+    // Fallback 2: Erro de Chave Estrangeira (23503) ou UUID inválido (22P02)
+    if (error && (error.code === '23503' || error.code === '22P02' || error.message?.toLowerCase().includes('foreign key') || error.message?.toLowerCase().includes('violates foreign key'))) {
+      console.warn('[Supabase] Restrição de chave estrangeira detectada. Reenviando com referências de UUID desvinculadas:', error.message);
+      payload.equipment_id = null;
+      payload.responsible_id = null;
+      payload.requester_id = null;
+      const retry = await tryUpsert(payload);
+      error = retry.error;
+    }
+
+    // Fallback 3: Conflito de order_number único (23505) entre dispositivos diferentes
+    if (error && (error.code === '23505' || error.message?.includes('order_number') || error.message?.includes('duplicate key'))) {
+      console.warn('[Supabase] Conflito de order_number detectado para', order.orderNumber, '- atualizando pelo registro existente ou gerando sufixo.');
+      const { data: existingRow } = await client
+        .from('work_orders')
+        .select('id, updated_at')
+        .eq('order_number', order.orderNumber)
+        .maybeSingle();
+
+      if (existingRow?.id) {
+        const localTime = new Date(order.updatedAt || order.createdAt || 0).getTime();
+        const remoteTime = new Date(existingRow.updated_at || 0).getTime();
+        if (localTime >= remoteTime) {
+          const updatePayload = { ...payload };
+          delete updatePayload.id;
+          const retryUpdate = await client
+            .from('work_orders')
+            .update(updatePayload)
+            .eq('id', existingRow.id);
+          error = retryUpdate.error;
+        } else {
+          // A nuvem já tem uma versão mais recente para esse número; não sobrescrever
+          return { success: true, syncedId: existingRow.id };
+        }
+      }
+    }
 
     if (error) {
       console.warn('Erro ao sincronizar WorkOrder no Supabase:', error.message);
@@ -146,14 +314,81 @@ export async function syncWorkOrderToSupabase(order: any): Promise<boolean> {
         errorType: 'NETWORK_SYNC',
         title: `Falha ao sincronizar OS ${order.orderNumber}`,
         message: error.message,
-        contextData: { orderId: order.id, orderNumber: order.orderNumber, error }
+        contextData: { orderId: safeId, orderNumber: order.orderNumber, error }
       }).catch(() => {});
-      return false;
+      return { success: false, error: error.message };
     }
-    return true;
+
+    console.info(`[Supabase] OS ${order.orderNumber} sincronizada com sucesso no banco de dados!`);
+    return { success: true, syncedId: payload.id };
   } catch (err: any) {
     console.warn('Falha na sincronização com Supabase:', err);
-    return false;
+    return { success: false, error: err?.message || 'Erro desconhecido ao sincronizar OS' };
+  }
+}
+
+export async function syncWorkOrderToSupabase(order: any): Promise<boolean> {
+  const res = await syncWorkOrderToSupabaseDetailed(order);
+  return res.success;
+}
+
+/**
+ * Puxa todas as Ordens de Serviço do Supabase com decodificação segura de dados aninhados
+ */
+export async function pullWorkOrdersFromSupabase(): Promise<{ success: boolean; orders: any[]; count: number; error?: string }> {
+  const client = getSupabase();
+  if (!client) return { success: false, orders: [], count: 0, error: 'Supabase não configurado.' };
+
+  try {
+    const { data, error } = await client.from('work_orders').select('*').order('date', { ascending: false });
+    if (error) {
+      return { success: false, orders: [], count: 0, error: error.message };
+    }
+
+    if (!data || data.length === 0) {
+      return { success: true, orders: [], count: 0 };
+    }
+
+    const mapped = data.map((row: any) => {
+      const rawValues = row.values || {};
+      return {
+        id: row.id,
+        orderNumber: row.order_number || row.orderNumber || 'OS-REMOTE',
+        requesterName: row.requester_name || row.requesterName || 'Usuário',
+        requesterId: row.requester_id || row.requesterId || '1',
+        date: row.date || new Date().toISOString().split('T')[0],
+        time: row.time || '08:00',
+        company: row.company || 'T&A Industrial Service',
+        unit: row.unit || 'Planta Principal',
+        department: row.department || 'Manutenção',
+        area: row.area || 'Produção',
+        equipmentId: row.equipment_id || row.equipmentId || '1',
+        equipmentCode: row.equipment_code || row.equipmentCode || 'EQP-01',
+        equipmentName: row.equipment_name || row.equipmentName || 'Equipamento Industrial',
+        type: row.type || 'Corretiva',
+        priority: row.priority || 'Normal',
+        description: row.description || '',
+        responsibleId: row.responsible_id || row.responsibleId || '1',
+        responsibleName: row.responsible_name || row.responsibleName || 'Técnico',
+        status: row.status || 'Aberta',
+        deadlineDate: row.deadline_date || row.deadlineDate || new Date().toISOString().split('T')[0],
+        deadlineTime: row.deadline_time || row.deadlineTime || '18:00',
+        scope: Array.isArray(row.scope) && row.scope.length > 0 ? row.scope : (rawValues.scope || []),
+        labor: Array.isArray(row.labor) && row.labor.length > 0 ? row.labor : (rawValues.labor || []),
+        resources: Array.isArray(row.resources) && row.resources.length > 0 ? row.resources : (rawValues.resources || []),
+        milestones: Array.isArray(row.milestones) && row.milestones.length > 0 ? row.milestones : (rawValues.milestones || []),
+        executions: Array.isArray(row.executions) && row.executions.length > 0 ? row.executions : (rawValues.executions || []),
+        observations: row.observations || '',
+        values: rawValues,
+        completedAt: row.completed_at || row.completedAt || undefined,
+        createdAt: row.created_at || row.createdAt || new Date().toISOString(),
+        updatedAt: row.updated_at || row.updatedAt || new Date().toISOString()
+      };
+    });
+
+    return { success: true, orders: mapped, count: mapped.length };
+  } catch (err: any) {
+    return { success: false, orders: [], count: 0, error: err.message };
   }
 }
 

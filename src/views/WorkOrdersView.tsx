@@ -19,7 +19,10 @@ import {
   AlertCircle,
   ArrowDownWideNarrow,
   ArrowUpNarrowWide,
-  History
+  History,
+  RefreshCw,
+  CheckCircle2,
+  X
 } from 'lucide-react';
 
 interface WorkOrdersViewProps {
@@ -36,7 +39,7 @@ export const WorkOrdersView: React.FC<WorkOrdersViewProps> = ({
   onEditWorkOrder,
 }) => {
   const handleOpenNew = onOpenNewWorkOrder || onOpenNewOS || (() => {});
-  const { workOrders, workOrderActivities } = useData();
+  const { workOrders, workOrderActivities, syncCloudWorkOrders } = useData();
   const { can } = useAuth();
 
   const [statusFilter, setStatusFilter] = useState<string>('ALL');
@@ -44,6 +47,44 @@ export const WorkOrdersView: React.FC<WorkOrdersViewProps> = ({
   const [priorityFilter, setPriorityFilter] = useState<string>('ALL');
   const [sortOrder, setSortOrder] = useState<'newest' | 'oldest'>('newest');
   const [isActivityLogOpen, setIsActivityLogOpen] = useState(false);
+  const [isSyncing, setIsSyncing] = useState(false);
+  const [syncFeedback, setSyncFeedback] = useState<{ success: boolean; message: string } | null>(null);
+
+  const handleTriggerSync = async () => {
+    setIsSyncing(true);
+    setSyncFeedback(null);
+    try {
+      const res = await syncCloudWorkOrders();
+      if (res.success) {
+        if (res.failedPushCount && res.failedPushCount > 0) {
+          setSyncFeedback({
+            success: false,
+            message: `Recebidas ${res.pulledCount} ordens da nuvem (${res.cloudCount ?? 0} no Supabase), porém ${res.failedPushCount} ordem(ns) local(is) falharam ao enviar: ${res.pushError || 'verifique o script SQL de correção em Configurações'}.`
+          });
+        } else {
+          setSyncFeedback({
+            success: true,
+            message: res.pulledCount > 0
+              ? `Sincronização concluída! ${res.pulledCount} ordem(ns) baixada(s) da nuvem (${res.cloudCount ?? res.totalOrders} no Supabase). Total de ${res.totalOrders} ordens ativas.`
+              : `Sincronização concluída! ${res.cloudCount ?? 0} ordem(ns) verificada(s) no Supabase e ${res.pushedCount} enviada(s). Todas as ${res.totalOrders} ordens estão atualizadas.`
+          });
+        }
+      } else {
+        setSyncFeedback({
+          success: false,
+          message: res.error || 'Não foi possível sincronizar com o Supabase.'
+        });
+      }
+    } catch (e: any) {
+      setSyncFeedback({
+        success: false,
+        message: e.message || 'Erro durante a sincronização.'
+      });
+    } finally {
+      setIsSyncing(false);
+      setTimeout(() => setSyncFeedback(null), 9000);
+    }
+  };
 
   // Filter list and sort by date (newest first by default)
   const filteredOrders = React.useMemo(() => {
@@ -148,7 +189,7 @@ export const WorkOrdersView: React.FC<WorkOrdersViewProps> = ({
           </p>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           {/* Export Actions */}
           <button
             onClick={() => exportWorkOrdersToCSV(filteredOrders)}
@@ -193,11 +234,23 @@ export const WorkOrdersView: React.FC<WorkOrdersViewProps> = ({
             )}
           </button>
 
+          {/* Sync Cloud Work Orders Button */}
+          <button
+            id="sync-cloud-work-orders-btn"
+            onClick={handleTriggerSync}
+            disabled={isSyncing}
+            className="flex items-center gap-1.5 px-3 py-2 text-xs font-semibold bg-slate-800 hover:bg-slate-700 text-slate-200 border border-amber-500/40 rounded-lg transition-colors disabled:opacity-50"
+            title="Sincronizar Ordens de Serviço com o Supabase (puxar ordens do computador e enviar ordens locais)"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 text-amber-400 ${isSyncing ? 'animate-spin' : ''}`} />
+            <span>{isSyncing ? 'Sincronizando...' : 'Sincronizar Nuvem'}</span>
+          </button>
+
           {can('criar') && (
             <button
               id="work-orders-new-btn"
               onClick={handleOpenNew}
-              className="flex items-center gap-2 px-4 py-2 text-xs font-bold bg-amber-500 hover:bg-amber-400 text-slate-950 rounded-lg transition-all shadow-md shadow-amber-500/20 active:scale-95 ml-2"
+              className="flex items-center gap-2 px-4 py-2 text-xs font-bold bg-amber-500 hover:bg-amber-400 text-slate-950 rounded-lg transition-all shadow-md shadow-amber-500/20 active:scale-95"
             >
               <PlusCircle className="w-4 h-4" />
               <span>Nova OS</span>
@@ -205,6 +258,33 @@ export const WorkOrdersView: React.FC<WorkOrdersViewProps> = ({
           )}
         </div>
       </div>
+
+      {/* Sync Feedback Notification */}
+      {syncFeedback && (
+        <div
+          className={`p-3 rounded-xl border text-xs flex items-center justify-between transition-all duration-300 ${
+            syncFeedback.success
+              ? 'bg-emerald-950/40 border-emerald-500/40 text-emerald-300'
+              : 'bg-rose-950/40 border-rose-500/40 text-rose-300'
+          }`}
+        >
+          <div className="flex items-center gap-2.5">
+            {syncFeedback.success ? (
+              <CheckCircle2 className="w-4 h-4 text-emerald-400 flex-shrink-0" />
+            ) : (
+              <AlertCircle className="w-4 h-4 text-rose-400 flex-shrink-0" />
+            )}
+            <span className="font-medium">{syncFeedback.message}</span>
+          </div>
+          <button
+            onClick={() => setSyncFeedback(null)}
+            className="p-1 text-slate-400 hover:text-slate-200"
+            title="Fechar"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
 
       {/* Quick Status Tabs */}
       <div className="flex items-center gap-2 overflow-x-auto pb-1 custom-scrollbar">

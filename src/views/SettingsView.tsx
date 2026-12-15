@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { useData } from '../contexts/DataContext';
 import { useAuth } from '../contexts/AuthContext';
-import { supabaseFullDDL } from '../lib/databaseSchema';
+import { supabaseFullDDL, SUPABASE_FIX_CONSTRAINTS_SQL } from '../lib/databaseSchema';
 import { AppStorage } from '../lib/storage';
 import { DataTable, Column } from '../components/common/DataTable';
 import { AuditLog } from '../types';
@@ -49,12 +49,15 @@ export const SettingsView: React.FC = () => {
     employees,
     parts,
     preventivePlans,
-    suppliers
+    suppliers,
+    syncCloudWorkOrders
   } = useData();
   const { currentUser, users, switchUser } = useAuth();
 
   const [activeTab, setActiveTab] = useState<'database' | 'connection' | 'audit' | 'system'>('connection');
   const [copied, setCopied] = useState(false);
+  const [copiedFix, setCopiedFix] = useState(false);
+  const [ddlTab, setDdlTab] = useState<'full' | 'fix'>('full');
   const [resetSuccess, setResetSuccess] = useState(false);
 
   // Supabase credentials state
@@ -67,6 +70,10 @@ export const SettingsView: React.FC = () => {
   // Full sync state
   const [syncingAll, setSyncingAll] = useState(false);
   const [syncAllResult, setSyncAllResult] = useState<{ success: boolean; count: number; error?: string } | null>(null);
+
+  // Cloud sync state (bidirectional orders sync)
+  const [syncingCloudOrders, setSyncingCloudOrders] = useState(false);
+  const [syncCloudResult, setSyncCloudResult] = useState<{ success: boolean; message: string } | null>(null);
 
   // Error simulation for customer complaints
   const [reportTitle, setReportTitle] = useState('');
@@ -134,10 +141,13 @@ export const SettingsView: React.FC = () => {
 
   const isConfigured = Boolean(supabaseUrl.trim() && supabaseKey.trim());
 
-  const handleSaveConnection = () => {
+  const handleSaveConnection = async () => {
     saveSupabaseConfig(supabaseUrl, supabaseKey);
     setSaveSuccess(true);
     setTimeout(() => setSaveSuccess(false), 3000);
+    if (supabaseUrl.trim() && supabaseKey.trim()) {
+      await handleSyncCloudOrders();
+    }
   };
 
   const handleTestConnection = async () => {
@@ -161,6 +171,39 @@ export const SettingsView: React.FC = () => {
     });
     setSyncAllResult(res);
     setSyncingAll(false);
+  };
+
+  const handleSyncCloudOrders = async () => {
+    setSyncingCloudOrders(true);
+    setSyncCloudResult(null);
+    try {
+      const res = await syncCloudWorkOrders();
+      if (res.success) {
+        if (res.failedPushCount && res.failedPushCount > 0) {
+          setSyncCloudResult({
+            success: false,
+            message: `${res.pulledCount} ordem(ns) obtida(s) da nuvem (${res.cloudCount ?? 0} no Supabase), mas ${res.failedPushCount} ordem(ns) local(is) falharam ao enviar: ${res.pushError || 'execute o Script de Correção na aba Esquema SQL DDL'}.`
+          });
+        } else {
+          setSyncCloudResult({
+            success: true,
+            message: `Sincronização concluída! ${res.cloudCount ?? 0} ordem(ns) encontrada(s) no Supabase, ${res.pulledCount} baixada(s) e ${res.pushedCount} enviada(s). Total de ${res.totalOrders} ordens ativas neste dispositivo.`
+          });
+        }
+      } else {
+        setSyncCloudResult({
+          success: false,
+          message: res.error || 'Erro ao sincronizar com o Supabase.'
+        });
+      }
+    } catch (e: any) {
+      setSyncCloudResult({
+        success: false,
+        message: e.message || 'Falha ao sincronizar com o Supabase.'
+      });
+    } finally {
+      setSyncingCloudOrders(false);
+    }
   };
 
   const handleSendClientReport = async (e: React.FormEvent) => {
@@ -192,6 +235,12 @@ export const SettingsView: React.FC = () => {
     navigator.clipboard.writeText(supabaseFullDDL);
     setCopied(true);
     setTimeout(() => setCopied(false), 3000);
+  };
+
+  const handleCopyFixDDL = () => {
+    navigator.clipboard.writeText(SUPABASE_FIX_CONSTRAINTS_SQL);
+    setCopiedFix(true);
+    setTimeout(() => setCopiedFix(false), 3000);
   };
 
   const handleResetData = () => {
@@ -373,17 +422,50 @@ export const SettingsView: React.FC = () => {
             </div>
 
             {isConfigured && (
-              <button
-                type="button"
-                onClick={handleSyncAllToSupabase}
-                disabled={syncingAll}
-                className="flex items-center gap-2 px-4 py-2.5 bg-emerald-600 hover:bg-emerald-500 text-slate-950 font-bold text-xs rounded-lg transition-colors shrink-0 shadow-md disabled:opacity-50"
-              >
-                <UploadCloud className="w-4 h-4" />
-                <span>{syncingAll ? 'Sincronizando...' : 'Enviar Todos os Dados para o Supabase'}</span>
-              </button>
+              <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  id="settings-sync-cloud-orders-btn"
+                  onClick={handleSyncCloudOrders}
+                  disabled={syncingCloudOrders}
+                  className="flex items-center justify-center gap-2 px-4 py-2.5 bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs rounded-lg transition-colors shadow-md disabled:opacity-50"
+                  title="Puxar ordens criadas em outros dispositivos (como computador) e atualizar dados na nuvem"
+                >
+                  <RefreshCw className={`w-4 h-4 ${syncingCloudOrders ? 'animate-spin' : ''}`} />
+                  <span>{syncingCloudOrders ? 'Sincronizando...' : 'Sincronizar Nuvem ⇄ Dispositivo'}</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleSyncAllToSupabase}
+                  disabled={syncingAll}
+                  className="flex items-center justify-center gap-2 px-4 py-2.5 bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 font-bold text-xs rounded-lg transition-colors shadow-md disabled:opacity-50"
+                >
+                  <UploadCloud className="w-4 h-4 text-emerald-400" />
+                  <span>{syncingAll ? 'Enviando...' : 'Enviar Todos os Dados para o Supabase'}</span>
+                </button>
+              </div>
             )}
           </div>
+
+          {syncCloudResult && (
+            <div className={`p-3 rounded-lg border text-xs flex items-center justify-between ${
+              syncCloudResult.success
+                ? 'bg-emerald-950/40 border-emerald-500/40 text-emerald-300'
+                : 'bg-rose-950/40 border-rose-500/40 text-rose-300'
+            }`}>
+              <div className="flex items-center gap-2">
+                {syncCloudResult.success ? <CheckCircle2 className="w-4 h-4" /> : <AlertCircle className="w-4 h-4" />}
+                <span>{syncCloudResult.message}</span>
+              </div>
+              <button
+                onClick={() => setSyncCloudResult(null)}
+                className="text-slate-400 hover:text-slate-200"
+              >
+                ×
+              </button>
+            </div>
+          )}
 
           {syncAllResult && (
             <div className={`p-3 rounded-lg border text-xs flex items-center justify-between ${
@@ -640,30 +722,87 @@ export const SettingsView: React.FC = () => {
       {/* Database Schema DDL Tab */}
       {activeTab === 'database' && (
         <div className="space-y-4">
-          <div className="flex items-center justify-between bg-slate-900/80 p-4 rounded-xl border border-slate-800">
-            <div>
-              <h3 className="text-sm font-bold text-slate-100">
-                Script SQL Completo para o Supabase (PostgreSQL)
-              </h3>
-              <p className="text-xs text-slate-400 mt-0.5">
-                Contém todas as tabelas (incluindo <span className="text-amber-400 font-mono">client_error_logs</span>), foreign keys, índices, políticas RLS e triggers de auditoria.
-              </p>
-            </div>
-
+          {/* Sub-tabs */}
+          <div className="flex items-center gap-2 border-b border-slate-800 pb-2">
             <button
-              onClick={handleCopyDDL}
-              className="flex items-center gap-2 px-4 py-2 text-xs font-bold bg-amber-500 hover:bg-amber-400 text-slate-950 rounded-lg transition-colors shadow-md shrink-0 ml-4"
+              onClick={() => setDdlTab('full')}
+              className={`px-3 py-1.5 text-xs font-semibold rounded-lg transition-colors ${
+                ddlTab === 'full'
+                  ? 'bg-amber-500 text-slate-950 font-bold'
+                  : 'bg-slate-900 text-slate-400 hover:text-slate-200'
+              }`}
             >
-              {copied ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
-              <span>{copied ? 'Copiado para o Clipboard!' : 'Copiar Script SQL'}</span>
+              1. Script Completo de Instalação (DDL)
+            </button>
+            <button
+              onClick={() => setDdlTab('fix')}
+              className={`px-3 py-1.5 text-xs font-semibold rounded-lg transition-colors flex items-center gap-1.5 ${
+                ddlTab === 'fix'
+                  ? 'bg-amber-500 text-slate-950 font-bold'
+                  : 'bg-slate-900 text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <span>2. Script de Correção &amp; Compatibilidade</span>
+              <span className="px-1.5 py-0.2 bg-amber-400/20 text-amber-300 text-[10px] rounded font-mono">Recomendado</span>
             </button>
           </div>
 
-          <div className="relative bg-slate-950 border border-slate-800 rounded-xl p-4 overflow-hidden shadow-2xl">
-            <pre className="font-mono text-xs text-emerald-400 overflow-x-auto max-h-[500px] custom-scrollbar leading-relaxed">
-              {supabaseFullDDL}
-            </pre>
-          </div>
+          {ddlTab === 'full' ? (
+            <>
+              <div className="flex items-center justify-between bg-slate-900/80 p-4 rounded-xl border border-slate-800">
+                <div>
+                  <h3 className="text-sm font-bold text-slate-100">
+                    Script SQL Completo para o Supabase (PostgreSQL)
+                  </h3>
+                  <p className="text-xs text-slate-400 mt-0.5">
+                    Contém todas as tabelas (incluindo <span className="text-amber-400 font-mono">client_error_logs</span>), foreign keys, índices, políticas RLS e triggers de auditoria.
+                  </p>
+                </div>
+
+                <button
+                  onClick={handleCopyDDL}
+                  className="flex items-center gap-2 px-4 py-2 text-xs font-bold bg-amber-500 hover:bg-amber-400 text-slate-950 rounded-lg transition-colors shadow-md shrink-0 ml-4"
+                >
+                  {copied ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
+                  <span>{copied ? 'Copiado para o Clipboard!' : 'Copiar Script SQL'}</span>
+                </button>
+              </div>
+
+              <div className="relative bg-slate-950 border border-slate-800 rounded-xl p-4 overflow-hidden shadow-2xl">
+                <pre className="font-mono text-xs text-emerald-400 overflow-x-auto max-h-[500px] custom-scrollbar leading-relaxed">
+                  {supabaseFullDDL}
+                </pre>
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="flex items-center justify-between bg-slate-900/80 p-4 rounded-xl border border-slate-800">
+                <div>
+                  <h3 className="text-sm font-bold text-amber-400 flex items-center gap-2">
+                    <Shield className="w-4 h-4" />
+                    Script de Correção e Compatibilidade (Executar no Supabase)
+                  </h3>
+                  <p className="text-xs text-slate-300 mt-0.5 leading-relaxed">
+                    Execute no SQL Editor do Supabase se você já possuía o banco criado antes. Ele remove restrições rígidas de chave estrangeira que bloqueavam o salvamento de ordens entre computador e celular.
+                  </p>
+                </div>
+
+                <button
+                  onClick={handleCopyFixDDL}
+                  className="flex items-center gap-2 px-4 py-2 text-xs font-bold bg-amber-500 hover:bg-amber-400 text-slate-950 rounded-lg transition-colors shadow-md shrink-0 ml-4"
+                >
+                  {copiedFix ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
+                  <span>{copiedFix ? 'Copiado para o Clipboard!' : 'Copiar Script de Correção'}</span>
+                </button>
+              </div>
+
+              <div className="relative bg-slate-950 border border-slate-800 rounded-xl p-4 overflow-hidden shadow-2xl">
+                <pre className="font-mono text-xs text-amber-300 overflow-x-auto max-h-[400px] custom-scrollbar leading-relaxed">
+                  {SUPABASE_FIX_CONSTRAINTS_SQL}
+                </pre>
+              </div>
+            </>
+          )}
         </div>
       )}
 

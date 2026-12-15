@@ -3,7 +3,7 @@ import { WorkOrder, WorkOrderStatus, WorkOrderType, WorkOrderPriority } from '..
 import { Modal } from '../common/Modal';
 import { useData } from '../../contexts/DataContext';
 import { useAuth } from '../../contexts/AuthContext';
-import { generateUUID } from '../../lib/utils';
+import { generateUUID, generateNextOrderNumber } from '../../lib/utils';
 import { ClipboardList, Plus, Building, Factory, MapPin, Phone } from 'lucide-react';
 
 interface WorkOrderFormModalProps {
@@ -200,10 +200,7 @@ export const WorkOrderFormModal: React.FC<WorkOrderFormModalProps> = ({
       setObservations(initialData.observations || '');
     } else {
       const now = new Date();
-      const currentYear = now.getFullYear();
-      const nextNum = String(workOrders.length + 95).padStart(4, '0');
-      
-      setOrderNumber(`OS-${currentYear}-${nextNum}`);
+      setOrderNumber(generateNextOrderNumber(workOrders));
       setRequesterName(currentUser?.name || '');
       setDate(now.toISOString().split('T')[0]);
       setTime(now.toTimeString().substring(0, 5));
