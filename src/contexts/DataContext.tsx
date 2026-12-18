@@ -755,7 +755,7 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
       if (!pullRes.success) {
         return {
           success: false,
-          error: `Falha ao buscar ordens no Supabase: ${pullRes.error || 'Erro desconhecido'}. Verifique se o script SQL foi executado.`,
+          error: `Falha ao buscar ordens no Supabase: ${pullRes.error || 'Erro desconhecido'}.`,
           totalOrders: workOrders.length,
           pulledCount: 0,
           pushedCount: 0

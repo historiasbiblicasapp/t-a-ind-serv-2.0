@@ -2,10 +2,15 @@ import { createClient, SupabaseClient } from '@supabase/supabase-js';
 
 let supabaseClient: SupabaseClient | null = null;
 
+function normalizeSupabaseUrl(raw: string): string {
+  return raw.trim().replace(/\/+$/, '');
+}
+
 export function getSupabaseConfig(): { url: string; anonKey: string; isConfigured: boolean } {
   const env = (import.meta as any).env || {};
-  const url = env.VITE_SUPABASE_URL || localStorage.getItem('tes_supabase_url') || '';
-  const anonKey = env.VITE_SUPABASE_ANON_KEY || localStorage.getItem('tes_supabase_key') || '';
+  const rawUrl = env.VITE_SUPABASE_URL || localStorage.getItem('tes_supabase_url') || '';
+  const url = normalizeSupabaseUrl(rawUrl);
+  const anonKey = (env.VITE_SUPABASE_ANON_KEY || localStorage.getItem('tes_supabase_key') || '').trim();
   return {
     url,
     anonKey,
@@ -14,7 +19,7 @@ export function getSupabaseConfig(): { url: string; anonKey: string; isConfigure
 }
 
 export function saveSupabaseConfig(url: string, anonKey: string): void {
-  localStorage.setItem('tes_supabase_url', url.trim());
+  localStorage.setItem('tes_supabase_url', normalizeSupabaseUrl(url));
   localStorage.setItem('tes_supabase_key', anonKey.trim());
   supabaseClient = null; // reset client to re-initialize
   if (typeof window !== 'undefined') {
@@ -40,7 +45,7 @@ export function getSupabase(): SupabaseClient | null {
 
 export async function testSupabaseConnection(url: string, key: string): Promise<{ success: boolean; message: string; count?: number }> {
   try {
-    const cleanUrl = url.trim();
+    const cleanUrl = normalizeSupabaseUrl(url);
     const cleanKey = key.trim();
     if (!cleanUrl || !cleanKey) {
       return { success: false, message: 'Informe a URL e a Anon Key do projeto Supabase.' };
@@ -52,6 +57,12 @@ export async function testSupabaseConnection(url: string, key: string): Promise<
         return {
           success: false,
           message: 'Conectou ao projeto, mas a tabela "work_orders" não existe no Supabase. Execute o Script SQL (aba Esquema SQL DDL) no SQL Editor do Supabase.'
+        };
+      }
+      if (error.message?.includes('Failed to fetch') || error.message?.includes('Rede indisponível')) {
+        return {
+          success: false,
+          message: 'Não foi possível alcançar o servidor Supabase. Verifique se a Project URL está correta e se o projeto não está pausado (Paused) no painel do Supabase.'
         };
       }
       return { success: false, message: `Erro ao consultar work_orders: ${error.message}` };
@@ -342,7 +353,16 @@ export async function pullWorkOrdersFromSupabase(): Promise<{ success: boolean; 
   try {
     const { data, error } = await client.from('work_orders').select('*').order('date', { ascending: false });
     if (error) {
-      return { success: false, orders: [], count: 0, error: error.message };
+      const msg = error.message || '';
+      if (msg.includes('Failed to fetch') || msg.includes('NetworkError') || msg.includes('Rede indisponível')) {
+        return {
+          success: false,
+          orders: [],
+          count: 0,
+          error: 'Não foi possível conectar ao servidor Supabase. Verifique se a Project URL está correta, se há internet e se o projeto não está pausado (Paused) no painel do Supabase.'
+        };
+      }
+      return { success: false, orders: [], count: 0, error: msg };
     }
 
     if (!data || data.length === 0) {

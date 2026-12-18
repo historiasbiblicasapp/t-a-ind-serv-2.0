@@ -1,5 +1,5 @@
 // T&A Industrial Service - Service Worker
-const CACHE_NAME = 'ta-service-v4-emblem';
+const CACHE_NAME = 'ta-service-v5-local-only';
 const STATIC_ASSETS = [
   '/',
   '/index.html',
@@ -20,9 +20,9 @@ self.addEventListener('install', (event) => {
   self.skipWaiting();
   event.waitUntil(
     caches.open(CACHE_NAME).then((cache) => {
-      console.log('[T&A SW v4] Precaching static assets for offline operation');
+      console.log('[T&A SW v5] Precaching static assets for offline operation');
       return cache.addAll(STATIC_ASSETS).catch((err) => {
-        console.warn('[T&A SW v4] Pre-cache warning:', err);
+        console.warn('[T&A SW v5] Pre-cache warning:', err);
       });
     })
   );
@@ -35,7 +35,7 @@ self.addEventListener('activate', (event) => {
       return Promise.all(
         cacheNames.map((name) => {
           if (name !== CACHE_NAME) {
-            console.log('[T&A SW v4] Removing outdated cache:', name);
+            console.log('[T&A SW v5] Removing outdated cache:', name);
             return caches.delete(name);
           }
         })
@@ -44,16 +44,20 @@ self.addEventListener('activate', (event) => {
   );
 });
 
-// Fetch Event: Network-First Strategy to ensure clients always see latest code
+// Fetch Event: Network-First Strategy ONLY for same-origin static/app requests
 self.addEventListener('fetch', (event) => {
   const url = new URL(event.request.url);
 
-  // Skip non-GET requests and browser extensions
-  if (event.request.method !== 'GET' || !url.protocol.startsWith('http')) {
+  // NEVER intercept non-GET requests, browser extensions, or external APIs (Supabase, CDNs, etc.)
+  if (
+    event.request.method !== 'GET' ||
+    !url.protocol.startsWith('http') ||
+    url.origin !== self.location.origin
+  ) {
     return;
   }
 
-  // Network-First with offline cache fallback for all requests
+  // Network-First with offline cache fallback for same-origin requests only
   event.respondWith(
     fetch(event.request)
       .then((networkResponse) => {
